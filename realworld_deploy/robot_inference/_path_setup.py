@@ -64,6 +64,7 @@ def get_ssh_key_path(key_name: str = 'id_server') -> str:
     """获取 SSH 密钥的绝对路径"""
     key_path = get_keys_dir() / key_name
     if key_path.exists():
+        key_path.chmod(0o600)
         return str(key_path)
     else:
         raise FileNotFoundError(f"SSH 密钥不存在: {key_path}")

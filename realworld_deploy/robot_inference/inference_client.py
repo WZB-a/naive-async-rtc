@@ -318,6 +318,8 @@ class LocalSocketClient:
         self.sender_thread = None
         self.receiver_thread = None
         self.transport_ready = Event()
+        self.sender_ready = Event()
+        self.receiver_ready = Event()
 
     def configure_protocol(self, session_id: int, camera_names):
         self.protocol_session_id = int(session_id)
@@ -347,6 +349,7 @@ class LocalSocketClient:
             self._configure_zmq_socket(sock)
             sock.connect(self._make_upload_endpoint())
             self.upload_socket = sock
+            self.sender_ready.set()
             self.transport_ready.set()
             while self.running:
                 try:
@@ -357,7 +360,21 @@ class LocalSocketClient:
                     break
                 try:
                     send_start_ns = time.time_ns()
-                    sock.send(payload, copy=True)
+                    deadline = time.monotonic() + max(1.0, self.timeout_s)
+                    sent = False
+                    while self.running:
+                        try:
+                            sock.send(payload, copy=True, flags=zmq.NOBLOCK)
+                            sent = True
+                            break
+                        except zmq.Again as exc:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"send timed out waiting for ZMQ peer at {self._make_upload_endpoint()}"
+                                ) from exc
+                            time.sleep(0.05)
+                    if not sent:
+                        raise RuntimeError("send aborted because transport is closing")
                     send_end_ns = time.time_ns()
                     result_queue.put((True, int(send_start_ns), float((send_end_ns - send_start_ns) / 1e6)))
                 except Exception as exc:
@@ -381,6 +398,7 @@ class LocalSocketClient:
             self.download_socket = sock
             poller = zmq.Poller()
             poller.register(sock, zmq.POLLIN)
+            self.receiver_ready.set()
             self.transport_ready.set()
             while self.running:
                 events = dict(poller.poll(100))
@@ -430,10 +448,16 @@ class LocalSocketClient:
             self.context = zmq.Context()
             self.running = True
             self.transport_ready.clear()
+            self.sender_ready.clear()
+            self.receiver_ready.clear()
             self.sender_thread = Thread(target=self._sender_loop, daemon=True)
             self.receiver_thread = Thread(target=self._receiver_loop, daemon=True)
             self.sender_thread.start()
             self.receiver_thread.start()
+            if not self.sender_ready.wait(timeout=2.0):
+                raise TimeoutError("ZeroMQ sender thread startup timed out")
+            if not self.receiver_ready.wait(timeout=2.0):
+                raise TimeoutError("ZeroMQ receiver thread startup timed out")
             if not self.transport_ready.wait(timeout=2.0):
                 raise TimeoutError("ZeroMQ transport thread startup timed out")
             print(f"[本地连接] ✓ ZeroMQ 已连接, upload={self._make_upload_endpoint()}, download={self._make_download_endpoint()}")
@@ -562,17 +586,20 @@ class SSHTunnelClient:
     """SSH 隧道客户端"""
     
     def __init__(self, ssh_host: str, ssh_user: str, ssh_key: str, ssh_port: int, 
-                 remote_port: int, local_port: int = 8007, action_port: Optional[int] = None, local_action_port: Optional[int] = None, timeout_s: float = 5.0, buffer_size: int = 4096, encoding: str = 'utf-8'):
+                 remote_port: int, local_port: int = 8007, action_port: Optional[int] = None, local_action_port: Optional[int] = None, remote_forward_host: str = '127.0.0.1', timeout_s: float = 5.0, buffer_size: int = 4096, encoding: str = 'utf-8'):
         self.ssh_host = ssh_host
         self.ssh_user = ssh_user
         self.ssh_key = ssh_key
         self.ssh_port = ssh_port
+        self.remote_forward_host = remote_forward_host
         self.remote_port = int(remote_port)
         self.local_port = int(local_port)
         self.remote_action_port = int(action_port if action_port is not None else (self.remote_port + 1))
         self.local_action_port = int(local_action_port if local_action_port is not None else (self.local_port + 1))
+        self.tunnel_process = None
         self.upload_tunnel_process = None
         self.download_tunnel_process = None
+        self.tunnel_stderr_thread = None
         self._transport = LocalSocketClient(
             server_ip='127.0.0.1',
             server_port=self.local_port,
@@ -582,13 +609,26 @@ class SSHTunnelClient:
             encoding=encoding,
         )
 
+    def _log_tunnel_stderr(self):
+        process = self.tunnel_process
+        if process is None or process.stderr is None:
+            return
+        try:
+            for raw_line in iter(process.stderr.readline, b''):
+                line = raw_line.decode(errors='ignore').strip()
+                if line:
+                    print(f"[SSH隧道] {line}")
+        except Exception:
+            pass
+
     def configure_protocol(self, session_id: int, camera_names):
         self._transport.configure_protocol(session_id, camera_names)
         
     def start_tunnel(self):
         print(
             f"[SSH隧道] 启动隧道: {self.ssh_host}:"
-            f"{self.remote_port}/{self.remote_action_port} -> localhost:{self.local_port}/{self.local_action_port}"
+            f"{self.remote_forward_host}:{self.remote_port}/{self.remote_action_port} "
+            f"-> localhost:{self.local_port}/{self.local_action_port}"
         )
         ssh_common_args = [
             'ssh', '-i', self.ssh_key, '-p', str(self.ssh_port),
@@ -596,22 +636,23 @@ class SSHTunnelClient:
             '-o', 'TCPKeepAlive=yes',
             '-o', 'ExitOnForwardFailure=yes',
         ]
-        upload_cmd = ssh_common_args + [
-                      '-L', f'{self.local_port}:127.0.0.1:{self.remote_port}',
-                      '-N', f'{self.ssh_user}@{self.ssh_host}']
-        download_cmd = ssh_common_args + [
-                        '-L', f'{self.local_action_port}:127.0.0.1:{self.remote_action_port}',
-                        '-N', f'{self.ssh_user}@{self.ssh_host}']
+        forward_args = ['-L', f'{self.local_port}:{self.remote_forward_host}:{self.remote_port}']
+        action_forward = f'{self.local_action_port}:{self.remote_forward_host}:{self.remote_action_port}'
+        observation_forward = f'{self.local_port}:{self.remote_forward_host}:{self.remote_port}'
+        if action_forward != observation_forward:
+            forward_args.extend(['-L', action_forward])
+        tunnel_cmd = ssh_common_args + forward_args + ['-N', f'{self.ssh_user}@{self.ssh_host}']
         
         try:
-            self.upload_tunnel_process = subprocess.Popen(upload_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            self.download_tunnel_process = subprocess.Popen(download_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.tunnel_process = subprocess.Popen(tunnel_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.upload_tunnel_process = self.tunnel_process
+            self.download_tunnel_process = self.tunnel_process
+            self.tunnel_stderr_thread = Thread(target=self._log_tunnel_stderr, daemon=True)
+            self.tunnel_stderr_thread.start()
             time.sleep(2)
-            if self.upload_tunnel_process.poll() is not None:
-                raise RuntimeError("upload tunnel exited unexpectedly")
-            if self.download_tunnel_process.poll() is not None:
-                raise RuntimeError("download tunnel exited unexpectedly")
-            print(f"[SSH隧道] ✓ 独立双隧道已建立")
+            if self.tunnel_process.poll() is not None:
+                raise RuntimeError("tunnel exited unexpectedly")
+            print(f"[SSH隧道] ✓ 双端口隧道已建立")
             return True
         except Exception as e:
             self.stop_tunnel()
@@ -620,13 +661,20 @@ class SSHTunnelClient:
     
     def stop_tunnel(self):
         closed_any = False
-        for process in (self.upload_tunnel_process, self.download_tunnel_process):
+        processes = {
+            id(process): process
+            for process in (self.tunnel_process, self.upload_tunnel_process, self.download_tunnel_process)
+            if process
+        }.values()
+        for process in processes:
             if process:
                 process.terminate()
                 process.wait()
                 closed_any = True
+        self.tunnel_process = None
         self.upload_tunnel_process = None
         self.download_tunnel_process = None
+        self.tunnel_stderr_thread = None
         if closed_any:
             print(f"[SSH隧道] ✓ 隧道已关闭")
     
@@ -717,7 +765,7 @@ class PolymetisInferenceClient:
                 }
             else:  # ssh mode
                 from inference_config_ssh import (
-                    SSH_HOST, SSH_USER, SSH_PORT,
+                    SSH_HOST, SSH_USER, SSH_PORT, REMOTE_FORWARD_HOST,
                     SERVER_PORT, LOCAL_PORT, OBSERVATION_PORT, ACTION_PORT,
                     LOCAL_OBSERVATION_PORT, LOCAL_ACTION_PORT,
                     ROBOT_IP, ROBOT_PORT, GRIPPER_PORT,
@@ -734,6 +782,7 @@ class PolymetisInferenceClient:
                 )
                 self.config = {
                     'ssh_host': SSH_HOST, 'ssh_user': SSH_USER, 'ssh_port': SSH_PORT,
+                    'remote_forward_host': REMOTE_FORWARD_HOST,
                     'server_port': SERVER_PORT,
                     'observation_port': OBSERVATION_PORT,
                     'action_port': ACTION_PORT,
@@ -781,6 +830,7 @@ class PolymetisInferenceClient:
                 local_port=self.config.get('local_observation_port', self.config['local_port']),
                 action_port=self.config.get('action_port'),
                 local_action_port=self.config.get('local_action_port'),
+                remote_forward_host=self.config.get('remote_forward_host', '127.0.0.1'),
                 timeout_s=self.config['socket_timeout'],
                 buffer_size=self.config['buffer_size'],
                 encoding=self.config['encoding']

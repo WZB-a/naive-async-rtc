@@ -7,6 +7,7 @@
 SSH_HOST = "115.190.134.186"
 SSH_USER = "jikangye"
 SSH_PORT = 22
+REMOTE_FORWARD_HOST = "127.0.0.1"  # SSH 登录到远端后访问推理服务的地址
 
 # 推理服务器配置
 SERVER_PORT = 8007
